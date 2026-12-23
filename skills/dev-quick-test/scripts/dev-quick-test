@@ -1,0 +1,864 @@
+#!/usr/bin/env python3
+"""Initialize, list, check, inspect, pause, resume, archive, or diagnose dev-quick-test projects."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+    import msvcrt
+
+
+SCHEMA = "2"
+PROJECT_REGISTRY_SCHEMA = 1
+RULES_START = f"<!-- dev-quick-test:rules:start schema={SCHEMA} -->"
+RULES_END = "<!-- dev-quick-test:rules:end -->"
+REGISTRY_MARKER = f"<!-- dev-quick-test:registry schema={SCHEMA} -->"
+UNIT_PATTERN = re.compile(r"^## Unit: `([a-z0-9]+(?:-[a-z0-9]+)*)`$")
+FIELD_PATTERN = re.compile(r"^- ([A-Za-z ]+): (.+)$")
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
+FIELDS = (
+    "State",
+    "Phase",
+    "Result",
+    "Current report",
+    "Source unit",
+    "Authoritative inputs",
+    "Input revision",
+    "Implementation scope",
+    "Dependencies",
+    "Blocker type",
+    "Blockers",
+    "Resume condition",
+    "Disposition",
+    "Frozen revision",
+    "Final evidence",
+)
+UNIT_STATES = {"pending", "active", "paused", "blocked", "complete"}
+PHASES = {"plan", "development", "semantic-and-mock-test", "report"}
+RESULTS = {"pending", "implemented", "partial", "blocked"}
+TASK_STATUSES = {"pending", "in_progress", "blocked", "resolved", "ignored"}
+WEAK_STATUSES = {"pending", "pass", "fail", "blocked", "not_available"}
+WEAK_TERMINAL = WEAK_STATUSES - {"pending"}
+WEAK_KINDS = {"semantic", "typecheck", "mock"}
+BLOCKER_TYPES = {"none", "unit", "shared", "external", "decision"}
+TASK_HEADER = ["ID", "Task", "Development check", "Status", "Evidence", "Disposition"]
+WEAK_HEADER = ["ID", "Kind", "Scenario", "Command", "Expected", "Status", "Evidence"]
+REPORT_FIELDS = ("Successful results", "Failed results", "Coverage gaps", "Next repair plan", "User action")
+IGNORED_DIRS = {".git", ".hg", ".svn", ".dev-quick-test", "node_modules", "__pycache__", ".cache"}
+
+
+@dataclass(frozen=True)
+class Issue:
+    path: Path
+    line: int
+    code: str
+    message: str
+
+
+@dataclass
+class Unit:
+    identifier: str
+    line: int
+    fields: dict[str, tuple[str, int]]
+
+
+def clean_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
+        return value[1:-1].strip()
+    return value
+
+
+def is_none(value: str) -> bool:
+    return clean_value(value).lower() == "none"
+
+
+def valid_disposition(value: str) -> bool:
+    parts: dict[str, str] = {}
+    for item in clean_value(value).split(";"):
+        key, separator, content = item.partition("=")
+        if separator:
+            parts[key.strip().lower()] = content.strip()
+    return all(parts.get(key) and not is_none(parts[key]) for key in ("source", "reason", "evidence"))
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def add_issue(issues: list[Issue], path: Path, line: int, code: str, message: str) -> None:
+    issues.append(Issue(path, max(1, line), code, message))
+
+
+def atomic_write(path: Path, content: str) -> None:
+    # 临时文件与目标位于同一目录，保证替换是原子的。
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary_path = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(temporary_path, path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked_file(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as lock:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            if os.fstat(lock.fileno()).st_size == 0:
+                lock.write(b"\0")
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            else:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def canonical_template() -> str:
+    path = Path(__file__).resolve().parents[1] / "docs" / "AGENTS-QUICK-TEST.md"
+    if not path.is_file():
+        raise FileNotFoundError(f"canonical rules template not found: {path}")
+    return read_text(path).strip()
+
+
+def managed_rules() -> str:
+    return f"{RULES_START}\n{canonical_template()}\n{RULES_END}"
+
+
+def project_registry_path() -> Path:
+    override = os.environ.get("DEV_QUICK_TEST_STATE_DIR")
+    if override:
+        state_root = Path(override).expanduser()
+    else:
+        codex_root = Path(os.environ.get("CODEX_HOME", Path(__file__).resolve().parents[3])).expanduser()
+        state_root = codex_root / "state" / "dev-quick-test"
+    return state_root / "projects.json"
+
+
+def load_project_registry() -> list[dict[str, str]]:
+    path = project_registry_path()
+    if not path.is_file():
+        return []
+    payload = json.loads(read_text(path))
+    if payload.get("schema") != PROJECT_REGISTRY_SCHEMA or not isinstance(payload.get("projects"), list):
+        raise ValueError(f"invalid project registry: {path}")
+    projects: list[dict[str, str]] = []
+    for item in payload["projects"]:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not isinstance(item.get("schema"), str):
+            raise ValueError(f"invalid project registry entry: {path}")
+        projects.append({"path": item["path"], "schema": item["schema"]})
+    return projects
+
+
+def register_project(root: Path) -> None:
+    path = project_registry_path()
+    lock_path = path.with_suffix(".lock")
+    with locked_file(lock_path):
+        projects = load_project_registry()
+        entries = {item["path"]: item for item in projects}
+        entries[str(root.resolve())] = {"path": str(root.resolve()), "schema": SCHEMA}
+        payload = {"schema": PROJECT_REGISTRY_SCHEMA, "projects": [entries[key] for key in sorted(entries)]}
+        atomic_write(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
+def detect_project_schema(root: Path) -> str:
+    if not root.is_dir():
+        return "unavailable"
+    schemas: set[str] = set()
+    for path in (root / "AGENTS.md", root / "QUICK-TESTS.md"):
+        if not path.is_file():
+            continue
+        schemas.update(re.findall(r"dev-quick-test:(?:rules:start|registry) schema=([0-9]+)", read_text(path)))
+    if len(schemas) != 1:
+        return "unavailable"
+    return schemas.pop()
+
+
+def list_projects() -> int:
+    print("Dev Quick Test projects:")
+    projects = load_project_registry()
+    if not projects:
+        print("- none")
+        return 0
+    for item in sorted(projects, key=lambda entry: entry["path"]):
+        root = Path(item["path"])
+        schema = detect_project_schema(root)
+        status = "available" if schema != "unavailable" else "unavailable"
+        print(f"- {item['path']}: schema={schema}, status={status}")
+    return 0
+
+
+def field_value(unit: Unit, name: str) -> str:
+    return clean_value(unit.fields[name][0])
+
+
+def field_line(unit: Unit, name: str) -> int:
+    return unit.fields[name][1]
+
+
+def parse_registry(root: Path, issues: list[Issue]) -> dict[str, Unit]:
+    path = root / "QUICK-TESTS.md"
+    if not path.is_file():
+        add_issue(issues, path, 1, "DQT100", "missing QUICK-TESTS.md registry")
+        return {}
+    lines = read_text(path).splitlines()
+    markers = [index for index, line in enumerate(lines) if line.strip() == REGISTRY_MARKER]
+    if len(markers) != 1:
+        add_issue(issues, path, 1, "DQT101", f"expected exactly one schema {SCHEMA} registry marker")
+    units: dict[str, Unit] = {}
+    index = 0
+    while index < len(lines):
+        match = UNIT_PATTERN.match(lines[index])
+        if not match:
+            index += 1
+            continue
+        identifier = match.group(1)
+        fields: dict[str, tuple[str, int]] = {}
+        cursor = index + 1
+        while cursor < len(lines) and not UNIT_PATTERN.match(lines[cursor]):
+            field_match = FIELD_PATTERN.match(lines[cursor])
+            if field_match:
+                name, value = field_match.groups()
+                if name in fields:
+                    add_issue(issues, path, cursor + 1, "DQT102", f'duplicate field "{name}"')
+                fields[name] = (value, cursor + 1)
+            cursor += 1
+        if identifier in units:
+            add_issue(issues, path, index + 1, "DQT103", f'duplicate unit "{identifier}"')
+        missing = [name for name in FIELDS if name not in fields]
+        extra = [name for name in fields if name not in FIELDS]
+        if missing:
+            add_issue(issues, path, index + 1, "DQT104", f'missing fields for "{identifier}": {", ".join(missing)}')
+        if extra:
+            add_issue(issues, path, index + 1, "DQT105", f'unknown fields for "{identifier}": {", ".join(extra)}')
+        if not missing:
+            units[identifier] = Unit(identifier, index + 1, fields)
+        index = cursor
+    return units
+
+
+def parse_json_array(value: str, path: Path, line: int, code: str, issues: list[Issue]) -> list[str]:
+    try:
+        payload = json.loads(clean_value(value))
+    except json.JSONDecodeError:
+        add_issue(issues, path, line, code, "expected a JSON string array")
+        return []
+    if not isinstance(payload, list) or any(not isinstance(item, str) or not item for item in payload):
+        add_issue(issues, path, line, code, "expected a JSON string array")
+        return []
+    if len(payload) != len(set(payload)):
+        add_issue(issues, path, line, code, "array contains duplicate entries")
+    return payload
+
+
+def valid_relative_path(value: str) -> bool:
+    path = PurePosixPath(value)
+    return bool(value) and not path.is_absolute() and value not in {".", ""} and ".." not in path.parts
+
+
+def validate_specs(specs: list[str], inputs: bool, path: Path, line: int, issues: list[Issue]) -> None:
+    for spec in specs:
+        prefix, separator, value = spec.partition(":")
+        valid = separator and prefix in {"path", "external"} and bool(value)
+        if prefix == "path":
+            valid = valid and valid_relative_path(value)
+        elif prefix == "external" and inputs:
+            valid = valid and "@" in value and not value.endswith("@")
+        if not valid:
+            add_issue(issues, path, line, "DQT106", f'invalid authority specification "{spec}"')
+
+
+def digest_specs(root: Path, specs: list[str]) -> str:
+    digest = hashlib.sha256()
+    for spec in sorted(specs):
+        prefix, _, value = spec.partition(":")
+        if prefix == "external":
+            digest.update(f"external\0{value}\0".encode())
+            continue
+        target = root / PurePosixPath(value)
+        if not target.exists() and not target.is_symlink():
+            raise ValueError(f"authority path does not exist: {value}")
+        paths = [target]
+        if target.is_dir():
+            paths = sorted(
+                item for item in target.rglob("*")
+                if not any(part in IGNORED_DIRS for part in item.relative_to(root).parts) and (item.is_file() or item.is_symlink())
+            )
+        for item in paths:
+            relative = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                digest.update(f"link\0{relative}\0{os.readlink(item)}\0".encode())
+            elif item.is_file():
+                digest.update(f"file\0{relative}\0".encode())
+                digest.update(item.read_bytes())
+                digest.update(b"\0")
+    return f"sha256:{digest.hexdigest()}"
+
+
+def parse_table(path: Path, lines: list[str], header: list[str], code: str, issues: list[Issue]) -> list[tuple[list[str], int]]:
+    expected = "| " + " | ".join(header) + " |"
+    indexes = [index for index, line in enumerate(lines) if line.strip() == expected]
+    if len(indexes) != 1:
+        add_issue(issues, path, 1, code, f'expected exactly one table with header "{expected}"')
+        return []
+    index = indexes[0]
+    if index + 1 >= len(lines) or not re.fullmatch(r"\|(?:\s*---\s*\|)+", lines[index + 1].strip()):
+        add_issue(issues, path, index + 1, code, "missing table separator")
+        return []
+    rows: list[tuple[list[str], int]] = []
+    for cursor in range(index + 2, len(lines)):
+        line = lines[cursor].strip()
+        if not line.startswith("|"):
+            break
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) != len(header):
+            add_issue(issues, path, cursor + 1, code, "table row has the wrong number of cells")
+            continue
+        rows.append((cells, cursor + 1))
+    return rows
+
+
+def parse_report(path: Path, lines: list[str], issues: list[Issue]) -> dict[str, tuple[str, int]]:
+    headings = [index for index, line in enumerate(lines) if line.strip() == "## Report"]
+    if len(headings) != 1:
+        add_issue(issues, path, 1, "DQT220", "expected exactly one Report section")
+        return {}
+    fields: dict[str, tuple[str, int]] = {}
+    for cursor in range(headings[0] + 1, len(lines)):
+        if lines[cursor].startswith("## "):
+            break
+        match = FIELD_PATTERN.match(lines[cursor])
+        if match and match.group(1) in REPORT_FIELDS:
+            fields[match.group(1)] = (match.group(2), cursor + 1)
+    missing = [name for name in REPORT_FIELDS if name not in fields]
+    if missing:
+        add_issue(issues, path, headings[0] + 1, "DQT221", f'missing report fields: {", ".join(missing)}')
+    return fields
+
+
+def check_agents(root: Path, issues: list[Issue]) -> None:
+    path = root / "AGENTS.md"
+    if not path.is_file():
+        add_issue(issues, path, 1, "DQT001", "missing AGENTS.md")
+        return
+    text = read_text(path)
+    if "dev-review-loop:rules:start" in text or "dev-mvp-spec:rules:start" in text or "dev-mvp-spec:workspace" in text:
+        add_issue(issues, path, 1, "DQT900", "framework conflict: another development workflow manages this project")
+        return
+    if text.count(RULES_START) != 1 or text.count(RULES_END) != 1:
+        add_issue(issues, path, 1, "DQT002", f"expected exactly one schema {SCHEMA} managed rules block")
+        return
+    start = text.index(RULES_START)
+    end = text.index(RULES_END, start) + len(RULES_END)
+    if text[start:end] != managed_rules():
+        add_issue(issues, path, 1, "DQT003", f"managed rules differ from the packaged schema {SCHEMA} template")
+
+
+def scope_overlap(first: str, second: str) -> bool:
+    if not first.startswith("path:") or not second.startswith("path:"):
+        return first == second
+    left = PurePosixPath(first[5:])
+    right = PurePosixPath(second[5:])
+    return left == right or left in right.parents or right in left.parents
+
+
+def has_started_repair(units: dict[str, Unit], source: str, source_scopes: list[str]) -> bool:
+    for candidate in units.values():
+        if field_value(candidate, "State") == "pending":
+            continue
+        try:
+            dependencies = json.loads(field_value(candidate, "Dependencies"))
+            repair_scopes = json.loads(field_value(candidate, "Implementation scope"))
+        except (TypeError, ValueError):
+            continue
+        if field_value(candidate, "Source unit") != source and (
+            not isinstance(dependencies, list) or source not in dependencies
+        ):
+            continue
+        if isinstance(repair_scopes, list) and all(isinstance(spec, str) for spec in repair_scopes):
+            if any(scope_overlap(original, repair) for original in source_scopes for repair in repair_scopes):
+                return True
+    return False
+
+
+def validate_unit_file(root: Path, unit: Unit, issues: list[Issue]) -> tuple[list[str], list[str]]:
+    path = root / field_value(unit, "Current report")
+    expected_path = root / f"QUICK-TEST-{unit.identifier}.md"
+    archived_path = root / "archive" / expected_path.name
+    if path not in {expected_path, archived_path}:
+        add_issue(issues, root / "QUICK-TESTS.md", field_line(unit, "Current report"), "DQT200", "Current report must use QUICK-TEST-<unit>.md or archive/QUICK-TEST-<unit>.md")
+        path = expected_path
+    if path == archived_path and field_value(unit, "State") != "complete":
+        add_issue(issues, root / "QUICK-TESTS.md", field_line(unit, "State"), "DQT200", "only complete units may be archived")
+    if not path.is_file():
+        add_issue(issues, path, 1, "DQT201", "missing unit report")
+        return [], []
+    lines = read_text(path).splitlines()
+    marker = f"<!-- dev-quick-test:unit unit={unit.identifier} schema={SCHEMA} -->"
+    if sum(line.strip() == marker for line in lines) != 1:
+        add_issue(issues, path, 1, "DQT202", "expected exactly one matching unit marker")
+    task_rows = parse_table(path, lines, TASK_HEADER, "DQT203", issues)
+    weak_rows = parse_table(path, lines, WEAK_HEADER, "DQT210", issues)
+    report = parse_report(path, lines, issues)
+    if not task_rows:
+        add_issue(issues, path, 1, "DQT204", "unit requires at least one development task")
+    task_ids: set[str] = set()
+    task_statuses: list[str] = []
+    for cells, line in task_rows:
+        identifier, _, _, status, evidence, disposition = cells
+        if not re.fullmatch(r"T[0-9]{3}", identifier) or identifier in task_ids:
+            add_issue(issues, path, line, "DQT205", f'invalid or duplicate task ID "{identifier}"')
+        task_ids.add(identifier)
+        if status not in TASK_STATUSES:
+            add_issue(issues, path, line, "DQT206", f'invalid task status "{status}"')
+        else:
+            task_statuses.append(status)
+        if status == "resolved" and is_none(evidence):
+            add_issue(issues, path, line, "DQT207", "resolved task requires evidence")
+        if status == "ignored" and not valid_disposition(disposition):
+            add_issue(issues, path, line, "DQT208", "ignored task requires source, reason, and evidence")
+    weak_ids: set[str] = set()
+    weak_statuses: list[str] = []
+    kinds: dict[str, int] = {kind: 0 for kind in WEAK_KINDS}
+    for cells, line in weak_rows:
+        identifier, kind, _, _, _, status, evidence = cells
+        if not re.fullmatch(r"W[0-9]{3}", identifier) or identifier in weak_ids:
+            add_issue(issues, path, line, "DQT211", f'invalid or duplicate weak-check ID "{identifier}"')
+        weak_ids.add(identifier)
+        if kind not in WEAK_KINDS:
+            add_issue(issues, path, line, "DQT212", f'invalid weak-check kind "{kind}"')
+        else:
+            kinds[kind] += 1
+        if status not in WEAK_STATUSES:
+            add_issue(issues, path, line, "DQT213", f'invalid weak-check status "{status}"')
+        else:
+            weak_statuses.append(status)
+        if status == "not_available" and kind != "typecheck":
+            add_issue(issues, path, line, "DQT214", "not_available is valid only for typecheck")
+        if status in WEAK_TERMINAL and is_none(evidence):
+            add_issue(issues, path, line, "DQT215", "terminal weak check requires evidence")
+    for kind, count in kinds.items():
+        if count == 0:
+            add_issue(issues, path, 1, "DQT216", f'missing required weak-check kind "{kind}"')
+    state = field_value(unit, "State")
+    phase = field_value(unit, "Phase")
+    result = field_value(unit, "Result")
+    if phase == "plan":
+        if any(status != "pending" for status in task_statuses + weak_statuses):
+            add_issue(issues, path, 1, "DQT217", "plan phase requires pending tasks and weak checks")
+    elif phase == "development" and any(status != "pending" for status in weak_statuses):
+        add_issue(issues, path, 1, "DQT218", "development phase requires pending weak checks")
+    if state == "complete" and report:
+        if any(status not in WEAK_TERMINAL for status in weak_statuses):
+            add_issue(issues, path, 1, "DQT222", "complete unit requires terminal weak checks")
+        if result == "implemented" and any(status not in {"resolved", "ignored"} for status in task_statuses):
+            add_issue(issues, path, 1, "DQT223", "implemented result requires terminal development tasks")
+        for name in ("Successful results", "User action"):
+            if name in report and is_none(report[name][0]):
+                add_issue(issues, path, report[name][1], "DQT224", f'complete report requires "{name}"')
+        unsuccessful = result != "implemented" or any(status in {"fail", "blocked", "not_available"} for status in weak_statuses)
+        if unsuccessful:
+            for name in ("Failed results", "Coverage gaps", "Next repair plan"):
+                if name in report and is_none(report[name][0]):
+                    add_issue(issues, path, report[name][1], "DQT225", f'unsuccessful weak checks require "{name}"')
+    return task_statuses, weak_statuses
+
+
+def check_project(root: Path, unit_filter: str | None = None, emit: bool = True) -> tuple[dict[str, Unit], list[Issue]]:
+    issues: list[Issue] = []
+    check_agents(root, issues)
+    units = parse_registry(root, issues)
+    if unit_filter and unit_filter not in units:
+        add_issue(issues, root / "QUICK-TESTS.md", 1, "DQT110", f'unknown unit "{unit_filter}"')
+    selected = {key: value for key, value in units.items() if unit_filter is None or key == unit_filter}
+    scopes: dict[str, list[str]] = {}
+    dependencies: dict[str, list[str]] = {}
+    for identifier, unit in selected.items():
+        registry = root / "QUICK-TESTS.md"
+        state = field_value(unit, "State")
+        phase = field_value(unit, "Phase")
+        result = field_value(unit, "Result")
+        blocker_type = field_value(unit, "Blocker type")
+        if state not in UNIT_STATES:
+            add_issue(issues, registry, field_line(unit, "State"), "DQT111", f'invalid state "{state}"')
+        if phase not in PHASES:
+            add_issue(issues, registry, field_line(unit, "Phase"), "DQT112", f'invalid phase "{phase}"')
+        if result not in RESULTS:
+            add_issue(issues, registry, field_line(unit, "Result"), "DQT113", f'invalid result "{result}"')
+        if blocker_type not in BLOCKER_TYPES:
+            add_issue(issues, registry, field_line(unit, "Blocker type"), "DQT114", f'invalid blocker type "{blocker_type}"')
+        if state == "pending" and (phase != "plan" or result != "pending"):
+            add_issue(issues, registry, unit.line, "DQT115", "pending unit requires plan phase and pending result")
+        if state in {"active", "paused", "blocked"} and phase not in {"development", "semantic-and-mock-test"}:
+            add_issue(issues, registry, unit.line, "DQT133", "open unit requires development or semantic-and-mock-test phase")
+        if state == "complete" and (phase != "report" or result == "pending"):
+            add_issue(issues, registry, unit.line, "DQT116", "complete unit requires report phase and terminal result")
+        if state != "complete" and result != "pending":
+            add_issue(issues, registry, unit.line, "DQT117", "non-complete unit requires pending result")
+        if state == "blocked" and (blocker_type == "none" or is_none(field_value(unit, "Blockers")) or is_none(field_value(unit, "Resume condition"))):
+            add_issue(issues, registry, unit.line, "DQT118", "blocked unit requires blocker type, blockers, and resume condition")
+        if state != "blocked" and blocker_type != "none":
+            add_issue(issues, registry, field_line(unit, "Blocker type"), "DQT119", "only blocked units may carry a blocker type")
+        inputs = parse_json_array(unit.fields["Authoritative inputs"][0], registry, field_line(unit, "Authoritative inputs"), "DQT120", issues)
+        unit_scopes = parse_json_array(unit.fields["Implementation scope"][0], registry, field_line(unit, "Implementation scope"), "DQT121", issues)
+        unit_dependencies = parse_json_array(unit.fields["Dependencies"][0], registry, field_line(unit, "Dependencies"), "DQT122", issues)
+        validate_specs(inputs, True, registry, field_line(unit, "Authoritative inputs"), issues)
+        validate_specs(unit_scopes, False, registry, field_line(unit, "Implementation scope"), issues)
+        if not inputs:
+            add_issue(issues, registry, field_line(unit, "Authoritative inputs"), "DQT134", "unit requires at least one authoritative input")
+        if not unit_scopes:
+            add_issue(issues, registry, field_line(unit, "Implementation scope"), "DQT135", "unit requires at least one implementation scope")
+        scopes[identifier] = unit_scopes
+        dependencies[identifier] = unit_dependencies
+        try:
+            input_digest = digest_specs(root, inputs)
+            if field_value(unit, "Input revision") != input_digest:
+                add_issue(issues, registry, field_line(unit, "Input revision"), "DQT123", "Input revision does not match authoritative inputs")
+            scope_digest = digest_specs(root, unit_scopes)
+            frozen = field_value(unit, "Frozen revision")
+            if phase in {"semantic-and-mock-test", "report"}:
+                if frozen != scope_digest and not (state == "complete" and has_started_repair(units, identifier, unit_scopes)):
+                    add_issue(issues, registry, field_line(unit, "Frozen revision"), "DQT124", "Frozen revision does not match implementation scope")
+            elif not is_none(frozen):
+                add_issue(issues, registry, field_line(unit, "Frozen revision"), "DQT125", "Frozen revision must be none before weak validation")
+        except ValueError as error:
+            add_issue(issues, registry, unit.line, "DQT126", str(error))
+        source = field_value(unit, "Source unit")
+        if source == identifier:
+            add_issue(issues, registry, field_line(unit, "Source unit"), "DQT136", "unit cannot reference itself as Source unit")
+        elif not is_none(source) and (source not in units or field_value(units[source], "State") != "complete"):
+            add_issue(issues, registry, field_line(unit, "Source unit"), "DQT127", "Source unit must reference a completed unit")
+        if identifier in unit_dependencies:
+            add_issue(issues, registry, field_line(unit, "Dependencies"), "DQT128", "unit cannot depend on itself")
+        for dependency in unit_dependencies:
+            if dependency not in units:
+                add_issue(issues, registry, field_line(unit, "Dependencies"), "DQT129", f'unknown dependency "{dependency}"')
+        if state == "complete" and is_none(field_value(unit, "Final evidence")):
+            add_issue(issues, registry, field_line(unit, "Final evidence"), "DQT130", "complete unit requires Final evidence")
+        validate_unit_file(root, unit, issues)
+    active = [identifier for identifier, unit in units.items() if field_value(unit, "State") == "active"]
+    for index, first in enumerate(active):
+        for second in active[index + 1:]:
+            if any(scope_overlap(left, right) for left in scopes.get(first, []) for right in scopes.get(second, [])):
+                add_issue(issues, root / "QUICK-TESTS.md", units[second].line, "DQT131", f'active implementation scopes overlap: "{first}" and "{second}"')
+    for identifier, values in dependencies.items():
+        for dependency in values:
+            if dependency in units and field_value(units[identifier], "State") == "active" and field_value(units[dependency], "State") != "complete":
+                add_issue(issues, root / "QUICK-TESTS.md", units[identifier].line, "DQT132", f'active unit has incomplete dependency "{dependency}"')
+    def visit(identifier: str, trail: tuple[str, ...]) -> None:
+        if identifier in trail:
+            cycle = " -> ".join((*trail[trail.index(identifier):], identifier))
+            add_issue(issues, root / "QUICK-TESTS.md", units[identifier].line, "DQT137", f"dependency cycle: {cycle}")
+            return
+        for dependency in dependencies.get(identifier, []):
+            if dependency in units:
+                visit(dependency, (*trail, identifier))
+    for identifier in selected:
+        visit(identifier, ())
+    if emit:
+        for issue in issues:
+            try:
+                relative = issue.path.relative_to(root)
+            except ValueError:
+                relative = issue.path
+            print(f"{relative}:{issue.line}: {issue.code} {issue.message}")
+        if not issues:
+            label = f'Unit "{unit_filter}" diagnostic' if unit_filter else "Quick-test check"
+            print(f"{label} passed: {len(selected)} units.")
+    return selected, issues
+
+
+def backup_generated(path: Path, root: Path) -> bool:
+    backup = root / ".dev-quick-test" / "backups" / f"{path.stem}.old{path.suffix}"
+    content = read_text(path)
+    if backup.exists() and read_text(backup) != content:
+        print(f"Initialization refused: backup conflict at {backup}", file=sys.stderr)
+        return False
+    if not backup.exists():
+        atomic_write(backup, content)
+    return True
+
+
+def initialize_project(root: Path) -> int:
+    agents = root / "AGENTS.md"
+    registry = root / "QUICK-TESTS.md"
+    if agents.is_file():
+        text = read_text(agents)
+        if "dev-review-loop:rules:start" in text or "dev-mvp-spec:rules:start" in text or "dev-mvp-spec:workspace" in text:
+            print("Initialization refused: another development workflow manages this project.", file=sys.stderr)
+            return 1
+    managed = agents.is_file() and RULES_START in read_text(agents) and RULES_END in read_text(agents)
+    unmanaged = []
+    if not managed:
+        if registry.exists():
+            unmanaged.append(registry)
+        unmanaged.extend(root.glob("QUICK-TEST-*.md"))
+    if unmanaged:
+        print("Initialization refused: unmanaged quick-test files already exist:", file=sys.stderr)
+        for path in sorted(set(unmanaged)):
+            print(f"  {path}", file=sys.stderr)
+        return 1
+    if managed:
+        text = read_text(agents)
+        start = text.index(RULES_START)
+        end = text.index(RULES_END, start) + len(RULES_END)
+        updated = f"{text[:start]}{managed_rules()}{text[end:]}"
+        if updated != text:
+            if not backup_generated(agents, root):
+                return 1
+            atomic_write(agents, updated)
+    else:
+        existing = read_text(agents).rstrip() + "\n\n" if agents.is_file() and read_text(agents).strip() else ""
+        atomic_write(agents, f"{existing}{managed_rules()}\n")
+        atomic_write(registry, f"# Quick Test Registry\n\n{REGISTRY_MARKER}\n\nNo units are registered.\n")
+    if check_project(root)[1]:
+        return 1
+    register_project(root)
+    return 0
+
+
+def project_state(units: dict[str, Unit]) -> str:
+    if not units:
+        return "empty"
+    if all(field_value(unit, "State") == "complete" for unit in units.values()):
+        return "complete"
+    if any(field_value(unit, "State") == "blocked" for unit in units.values()):
+        return "blocked"
+    return "open"
+
+
+def status_counts(root: Path, unit: Unit) -> tuple[dict[str, int], dict[str, int]]:
+    path = root / field_value(unit, "Current report")
+    lines = read_text(path).splitlines()
+    tasks = {status: 0 for status in sorted(TASK_STATUSES)}
+    weak = {status: 0 for status in sorted(WEAK_STATUSES)}
+    for cells, _ in parse_table(path, lines, TASK_HEADER, "DQT203", []):
+        if cells[3] in tasks:
+            tasks[cells[3]] += 1
+    for cells, _ in parse_table(path, lines, WEAK_HEADER, "DQT210", []):
+        if cells[5] in weak:
+            weak[cells[5]] += 1
+    return tasks, weak
+
+
+def format_counts(counts: dict[str, int], order: tuple[str, ...]) -> str:
+    return ", ".join(f"{status}={counts[status]}" for status in order)
+
+
+def print_units(root: Path, mode: str, unit_identifier: str | None = None) -> int:
+    _, issues = check_project(root, unit_identifier if mode == "status" else None, emit=False)
+    if issues:
+        check_project(root, unit_identifier if mode == "status" else None)
+        return 1
+    units = parse_registry(root, [])
+    if mode == "status":
+        if unit_identifier:
+            selected = [units[unit_identifier]] if unit_identifier in units else []
+        else:
+            selected = list(units.values())
+        print(f"Quick-test project state: {project_state(units)}")
+    elif mode == "pause":
+        selected = [unit for unit in units.values() if field_value(unit, "State") == "active"]
+    else:
+        selected = [unit for unit in units.values() if field_value(unit, "State") == "paused"]
+    if unit_identifier is None or mode == "status":
+        print(f"Quick-test {mode} units:")
+        for unit in selected:
+            inputs = json.loads(field_value(unit, "Authoritative inputs"))
+            scopes = json.loads(field_value(unit, "Implementation scope"))
+            print(f"- {unit.identifier}: state={field_value(unit, 'State')}, phase={field_value(unit, 'Phase')}, result={field_value(unit, 'Result')}, input_revision={digest_specs(root, inputs)}, scope_revision={digest_specs(root, scopes)}")
+            if mode == "status":
+                tasks, weak = status_counts(root, unit)
+                print(f"  TASK: {format_counts(tasks, ('pending', 'in_progress', 'blocked', 'resolved', 'ignored'))}")
+                print(f"  WEAK: {format_counts(weak, ('pending', 'pass', 'fail', 'blocked', 'not_available'))}")
+        if not selected:
+            print("- none")
+        return 0
+    matches = [unit for unit in selected if unit.identifier == unit_identifier]
+    if not matches:
+        print(f'dev-quick-test: unit "{unit_identifier}" is not eligible for --{mode}', file=sys.stderr)
+        return 1
+    target = matches[0]
+    path = root / "QUICK-TESTS.md"
+    lines = read_text(path).splitlines()
+    new_state = "paused" if mode == "pause" else "active"
+    lines[field_line(target, "State") - 1] = f"- State: `{new_state}`"
+    atomic_write(path, "\n".join(lines) + "\n")
+    print(f'{unit_identifier}: {field_value(target, "State")} -> {new_state}')
+    return 1 if check_project(root)[1] else 0
+
+
+def doctor(root: Path | None) -> int:
+    skill_root = Path(__file__).resolve().parents[1]
+    required = [
+        "SKILL.md", "README.md", "usage.md", "cli.md", "agents/openai.yaml",
+        "docs/AGENTS-QUICK-TEST.md", "references/project-format.md",
+        "scripts/dev-quick-test", "scripts/dev-quick-test.cmd", "scripts/tests/test_dev_quick_test.py",
+    ]
+    errors = [f"missing package file: {name}" for name in required if not (skill_root / name).is_file()]
+    help_text = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--help"], check=False, capture_output=True, text=True).stdout
+    documents = "\n".join(read_text(skill_root / name) for name in ("SKILL.md", "README.md", "usage.md", "cli.md"))
+    for flag in ("--list-projects", "--init", "--check", "--status", "--pause", "--resume", "--archive", "--doctor"):
+        if flag not in help_text or flag not in documents:
+            errors.append(f"mode documentation mismatch: {flag}")
+    try:
+        compile(read_text(Path(__file__).resolve()), str(Path(__file__).resolve()), "exec")
+    except SyntaxError as error:
+        errors.append(f"Python compilation failed: {error}")
+    if os.environ.get("DEV_QUICK_TEST_DOCTOR_CHILD") != "1" and not errors:
+        environment = os.environ.copy()
+        environment["DEV_QUICK_TEST_DOCTOR_CHILD"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        tests = subprocess.run([sys.executable, "-m", "unittest", "scripts/tests/test_dev_quick_test.py"], cwd=skill_root, env=environment, check=False, capture_output=True, text=True)
+        if tests.returncode:
+            errors.append("unit tests failed")
+    registered: list[Path] = []
+    for entry in load_project_registry():
+        if detect_project_schema(Path(entry["path"])) == "unavailable":
+            errors.append(f"stale/unavailable registry entry: {entry['path']}")
+        else:
+            registered.append(Path(entry["path"]))
+    for target in ([root] if root else registered):
+        _, project_issues = check_project(target, emit=False)
+        errors.extend(f"project: {issue.code} {issue.message}" for issue in project_issues)
+    for error in errors:
+        print(f"ERROR: {error}")
+    print(f"Doctor {'failed' if errors else 'passed'}: dev-quick-test ({len(errors)} issues)")
+    return 1 if errors else 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    epilog = (
+        "Examples (常用示例):\n"
+        "  dev-quick-test --init /path/to/project             # 初始化快速测试工作区\n"
+        "  dev-quick-test --list-projects                     # 列出已注册快速测试项目\n"
+        "  dev-quick-test --check /path/to/project            # 校验测试记录与注册表一致性\n"
+        "  dev-quick-test --status /path/to/project --unit u1 # 查看指定测试单元状态\n"
+        "  dev-quick-test --archive /path/to/project --unit u1 # 归档已完成测试单元\n"
+        "  dev-quick-test --doctor /path/to/project           # 诊断环境与项目状态\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="dev-quick-test",
+        description="dev-quick-test 快速测试工作流管理工具（初始化、校验、状态流转、归档与诊断）。",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init", metavar="PROJECT_PATH", dest="init_path", help="初始化快速测试工作区骨架")
+    mode.add_argument("--check", metavar="PROJECT_PATH", dest="check_path", help="校验项目与单元测试文档一致性（可配 --unit）")
+    mode.add_argument("--status", metavar="PROJECT_PATH", dest="status_path", help="查看项目或指定测试单元状态（可配 --unit）")
+    mode.add_argument("--pause", metavar="PROJECT_PATH", dest="pause_path", help="列出可暂停单元，或配合 --unit 将指定单元状态改为 paused")
+    mode.add_argument("--resume", metavar="PROJECT_PATH", dest="resume_path", help="列出可恢复单元，或配合 --unit 将指定单元状态改为 active")
+    mode.add_argument("--archive", metavar="PROJECT_PATH", dest="archive_path", help="归档已完成的测试单元报告（须配合 --unit）")
+    mode.add_argument("--list-projects", action="store_true", dest="list_projects", help="列出所有已注册的 dev-quick-test 项目")
+    mode.add_argument("--doctor", nargs="?", const="", metavar="PROJECT_PATH", dest="doctor_path", help="执行环境与可选项目的健康诊断")
+    parser.add_argument("--unit", metavar="UNIT_ID", help="指定目标测试单元 ID（用于 --check/--status/--pause/--resume/--archive）")
+    args = parser.parse_args(argv)
+    args.parser = parser
+    if args.unit and not (args.check_path or args.status_path or args.pause_path or args.resume_path or args.archive_path):
+        parser.error("--unit requires --check, --status, --pause, --resume, or --archive")
+    return args
+
+
+def resolve_root(raw_path: str) -> Path:
+    root = Path(raw_path).expanduser().resolve()
+    if not root.exists():
+        raise ValueError(f"project path does not exist: {root}")
+    if not root.is_dir():
+        raise ValueError(f"project path is not a directory: {root}")
+    return root
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        if args.doctor_path is not None:
+            return doctor(resolve_root(args.doctor_path) if args.doctor_path else None)
+        if not any((args.init_path, args.check_path, args.status_path, args.pause_path, args.resume_path, args.archive_path, args.list_projects)):
+            args.parser.print_help()
+            return 0
+        if args.list_projects:
+            return list_projects()
+        if args.init_path:
+            return initialize_project(resolve_root(args.init_path))
+        if args.check_path:
+            return 1 if check_project(resolve_root(args.check_path), args.unit)[1] else 0
+        if args.status_path:
+            return print_units(resolve_root(args.status_path), "status", args.unit)
+        if args.archive_path:
+            if not args.unit:
+                args.parser.error("--archive requires --unit")
+            root = resolve_root(args.archive_path)
+            units = parse_registry(root, [])
+            unit = units.get(args.unit)
+            if unit is None or field_value(unit, "State") != "complete":
+                print("--archive requires a complete unit", file=sys.stderr)
+                return 1
+            _, issues = check_project(root, emit=False)
+            if issues:
+                print("project check must pass before archiving", file=sys.stderr)
+                return 1
+            source = root / f"QUICK-TEST-{args.unit}.md"
+            target = root / "archive" / source.name
+            if not source.is_file() or target.exists():
+                print(f"missing source or existing archive target: {source}", file=sys.stderr)
+                return 1
+            registry = root / "QUICK-TESTS.md"
+            old_content = read_text(registry)
+            old_entry = f"- Current report: `QUICK-TEST-{args.unit}.md`"
+            if old_entry not in old_content:
+                print("registry current-report entry does not match", file=sys.stderr)
+                return 1
+            content = old_content.replace(old_entry, f"- Current report: `archive/QUICK-TEST-{args.unit}.md`", 1)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(registry, content)
+            try:
+                source.replace(target)
+                _, issues = check_project(root, emit=False)
+                if issues:
+                    target.replace(source)
+                    atomic_write(registry, old_content)
+                    print("post-archive project check failed; archive was rolled back", file=sys.stderr)
+                    return 1
+            except OSError:
+                atomic_write(registry, old_content)
+                raise
+            print(f"Archived quick-test unit: {args.unit}")
+            return 0
+        if args.pause_path:
+            return print_units(resolve_root(args.pause_path), "pause", args.unit)
+        return print_units(resolve_root(args.resume_path), "resume", args.unit)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as error:
+        print(f"dev-quick-test: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Dev Quick Test"
+  short_description: "Manage schema 2 single-round plan, development, weak validation, and report projects"
+  default_prompt: "Use $dev-quick-test with no mode flag and explain its schema 2 session and CLI modes."

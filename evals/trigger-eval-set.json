@@ -1,0 +1,20 @@
+[
+  {"query": "初始化一个 schema 2 quick-test 快速验证项目", "should_trigger": true},
+  {"query": "$dev-quick-test --list-projects", "should_trigger": true},
+  {"query": "运行 quick-test 弱验证并生成单元报告", "should_trigger": true},
+  {"query": "Start a single-round plan, implement, weak-validation, and report unit for the webhook helper", "should_trigger": true},
+  {"query": "用 QUICK-TESTS.md 记录一个单轮开发验证任务，失败项直接写进报告不要同轮返修", "should_trigger": true},
+  {"query": "检查这个 schema 2 快速测试项目的结构和摘要是否完整", "should_trigger": true},
+  {"query": "Show status counts for all tasks and weak checks in unit billing-smoke", "should_trigger": true},
+  {"query": "暂停当前 quick-test 单元，明天再继续跑", "should_trigger": true},
+  {"query": "归档已经完成的 QUICK-TEST-export.md 报告到 archive/", "should_trigger": true},
+  {"query": "Run $dev-quick-test --doctor to check the registry and package health", "should_trigger": true},
+  {"query": "迁移旧的 MVP spec 项目到 schema 4 双工作区", "should_trigger": false},
+  {"query": "初始化一个带多轮独立评审闭环的 TODOs.md 项目", "should_trigger": false},
+  {"query": "用 md-review 审查 PRD 文档", "should_trigger": false},
+  {"query": "帮我写一份 Playwright E2E 测试脚本并跑完全量回归", "should_trigger": false},
+  {"query": "修复这个 Python 脚本里的 KeyError 并重新跑 pytest", "should_trigger": false},
+  {"query": "Create a handoff seal for unit auth before dispatching a subagent", "should_trigger": false},
+  {"query": "帮我调研一下轻量级队列库该选哪个", "should_trigger": false},
+  {"query": "把代码提交并推送到 GitHub 仓库", "should_trigger": false}
+]
