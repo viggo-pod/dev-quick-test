@@ -3,7 +3,7 @@ name: dev-quick-test
 description: Initialize, list, start, run, check, inspect, pause, resume, archive, or diagnose schema 2 quick-test projects governed by plan, development, weak validation, and report phases.
 license: MIT
 metadata:
-  author: viggo-pod
+  author: cycliclab
   category: workflow-orchestration
   tags: [QuickTest, Validation, Schema2, Orchestration]
 ---

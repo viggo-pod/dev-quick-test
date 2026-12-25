@@ -5,8 +5,8 @@
 Schema 2 single-round development workflow (plan, implement, weak validation, report) for AI coding agents.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/viggo-pod/dev-quick-test/actions/workflows/ci.yml/badge.svg)](https://github.com/viggo-pod/dev-quick-test/actions/workflows/ci.yml)
-[![Skills](https://skills.sh/b/viggo-pod/dev-quick-test)](https://www.skills.sh/viggo-pod/dev-quick-test/dev-quick-test)
+[![CI](https://github.com/cycliclab/dev-quick-test/actions/workflows/ci.yml/badge.svg)](https://github.com/cycliclab/dev-quick-test/actions/workflows/ci.yml)
+[![Skills](https://skills.sh/b/cycliclab/dev-quick-test)](https://www.skills.sh/cycliclab/dev-quick-test/dev-quick-test)
 [![Python 3](https://img.shields.io/badge/python-3.9%2B-blue.svg)](skills/dev-quick-test/scripts/dev-quick-test)
 
 **[English](README.md) · [简体中文](README-zh.md)**
@@ -30,7 +30,7 @@ Schema 2 single-round development workflow (plan, implement, weak validation, re
 
 ```bash
 # Via skills CLI
-npx skills add viggo-pod/dev-quick-test
+npx skills add cycliclab/dev-quick-test
 
 # Or copy manually
 cp -r skills/dev-quick-test ~/.agents/skills/
